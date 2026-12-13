@@ -29,14 +29,14 @@ if ($Action -ne 'test') {
 }
 if ($Action -eq 'uninstall') {
     if (!(Test-Path $marker)) {return}
-    if ((Test-Path "$dir\dns-managed") -or (Test-Path "$dir\pool-managed")) {
+    if ((Test-Path "$dir\dns-managed") -or (Test-Path "$dir\pool-managed") -or (Test-Path "$dir\route-managed")) {
         $pyw=Get-Content "$dir\python.path" -Encoding UTF8 -Raw
         $py=Join-Path (Split-Path $pyw.Trim()) 'python.exe'
         & $py -I "$dir\kiree_doh.py" undo
         Check-Exit
     }
     if (Test-Path $link) {Remove-Item -LiteralPath $link}
-    foreach ($file in 'KireeTray.exe','Kiree-Direct.cmd','kiree_doh.py','python.path','kiree.path','DoH.log','DoH.previous.log','dns-managed','pool-managed','companion.installed') {
+    foreach ($file in 'KireeTray.exe','Kiree-Direct.cmd','kiree_doh.py','python.path','kiree.path','DoH.log','DoH.previous.log','dns-managed','pool-managed','route-managed','companion.installed') {
         $path=Join-Path $dir $file
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
     }

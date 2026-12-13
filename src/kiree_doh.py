@@ -81,21 +81,61 @@ def pool(config, undo=False):
     return True
 
 
+def tun_sniff(config):
+    return next((i.get("sniffing") for i in config.get("inbounds", [])
+                 if i.get("tag") == "tun-in" and i.get("protocol") == "tun"), None)
+
+
+def smart_route(config, undo=False):
+    # Re-resolve sniffed hosts before the GeoIP rules, not after the catch-all.
+    sniff = tun_sniff(config)
+    routing = config["routing"]
+    rules = routing["rules"]
+    if sniff != {"enabled": True, "routeOnly": not undo,
+                 "destOverride": ["http", "tls", "fakedns"]}:
+        return False
+    if len(rules) < 2:
+        return False
+    direct, default = rules[-2:]
+    if not (direct.get("inboundTag") == default.get("inboundTag") == ["tun-in"]
+            and direct.get("outboundTag") == "direct-out"
+            and direct.get("ip") == ["ext:geoip-only-cn-private.dat:" + k for k in ("cn", "private")]
+            and default.get("balancerTag") == "proxy-balancer"):
+        return False
+    if undo:
+        if routing.get("domainStrategy") != "IPOnDemand":
+            return False
+        del routing["domainStrategy"]
+    elif "domainStrategy" in routing:
+        return False
+    else:
+        routing["domainStrategy"] = "IPOnDemand"
+    sniff["routeOnly"] = undo
+    return True
+
+
+def matches(config, expected):
+    return tun_sniff(config) == tun_sniff(expected) and all(
+        config.get(k) == expected.get(k) for k in ("routing", "dns", "observatory"))
+
+
 def prepare(config):
     dns_changed = patch(config)
-    return pool(config) or dns_changed
+    return any((pool(config), smart_route(config), dns_changed))
 
 
 def modify(undo=False):
     pool_mark = HOME / "pool-managed"
-    if undo and not (MARK.exists() or pool_mark.exists()):
+    route_mark = HOME / "route-managed"
+    if undo and not (MARK.exists() or pool_mark.exists() or route_mark.exists()):
         return
     original = PROFILE.read_bytes()
     data = json.loads(original)
     config = data["networkConfig"]["serviceData"]
     dns_changed = (not undo or MARK.exists()) and patch(config, undo)
     pool_changed = (not undo or pool_mark.exists()) and pool(config, undo)
-    if not (dns_changed or pool_changed):
+    route_changed = (not undo or route_mark.exists()) and smart_route(config, undo)
+    if not (dns_changed or pool_changed or route_changed):
         return
     with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as f:
         tmp = Path(f.name)
@@ -107,8 +147,10 @@ def modify(undo=False):
             MARK.touch()
         if not undo and pool_changed:
             pool_mark.touch()
+        if not undo and route_changed:
+            route_mark.touch()
         os.replace(tmp, PROFILE)
-        log("restored" if undo else f"profile update dns={dns_changed} pool={pool_changed}")
+        log("restored" if undo else f"profile update dns={dns_changed} pool={pool_changed} route={route_changed}")
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -137,7 +179,7 @@ def reload_if_needed(pid, force=False, running=lambda: True):
         return
     modify()
     service = read(PROFILE)["networkConfig"]["serviceData"]
-    if any(service.get(k) != before.get(k) for k in ("routing", "dns", "observatory")):
+    if not matches(service, before):
         raise ValueError("Profile changed")
     if not running() or ACTIVE.stat().st_mtime_ns != stamp or agent("status", pid) != "connected":
         return
@@ -147,10 +189,9 @@ def reload_if_needed(pid, force=False, running=lambda: True):
             return
         agent("connect", pid)
         after = read(ACTIVE)
-        if agent("status", pid) != "connected" or any(
-                after.get(k) != before.get(k) for k in ("routing", "dns", "observatory")):
+        if agent("status", pid) != "connected" or not matches(after, before):
             raise RuntimeError("Reload verification failed")
-        log("reconnected, verified rules/DNS/observation")
+        log("reconnected, verified rules/DNS/observation/sniffing")
     except Exception:
         if not force:
             modify(True)
@@ -274,6 +315,8 @@ class Recovery:
         self.streaks = {}
         self.last = float("-inf")
         self.attempts = []
+        self.healthy = 0
+        self.reason = "monitoring"
 
     def failed(self, results, now):
         self.attempts = [t for t in self.attempts if now - t < 1800]
@@ -281,10 +324,22 @@ class Recovery:
         self.streaks = {name: self.streaks.get(name, 0) + 1
                         for name, value in results.items()
                         if value != "invalid" and not reachable(value)}
+        if results.keys() == TARGETS.keys() and all(map(reachable, results.values())):
+            self.healthy += 1
+            if self.healthy >= 2:
+                self.attempts.clear()
+        else:
+            self.healthy = 0
+        self.reason = "retry"
         if max(self.streaks.values(), default=0) <= RETRIES:
             return False
-        if now - self.last < 300 or len(self.attempts) >= 3:
+        cooldown = self.last + (300 if self.attempts else 60)
+        budget = self.attempts[0] + 1800 if len(self.attempts) >= 3 else float("-inf")
+        if now < max(cooldown, budget):
+            cause = "budget" if budget > cooldown else "cooldown"
+            self.reason = f"{cause} wait={max(cooldown, budget) - now:.1f}s"
             return False
+        self.reason = "threshold"
         self.attempts.append(now)
         self.last = now
         return True
@@ -319,6 +374,7 @@ def watch(pid):
             if stamp != loaded:
                 log("session configuration loaded")
                 recovery.streaks.clear()
+                recovery.healthy = 0
                 next_check = time.monotonic() + 15
                 if prepare(read(ACTIVE)):
                     if not running(2000):
@@ -344,7 +400,7 @@ def watch(pid):
             if any(n <= RETRIES for n in recovery.streaks.values()):
                 next_check = min(next_check, time.monotonic() + 4)
             if recovery.streaks:
-                log(f"outage streaks={recovery.streaks} reconnect={reconnect}")
+                log(f"outage streaks={recovery.streaks} reconnect={reconnect} reason={recovery.reason}")
                 if not reconnect and (diagnostic is None or diagnostic.done()):
                     diagnostic = executor.submit(diagnostics, results, stamp)
             if reconnect:

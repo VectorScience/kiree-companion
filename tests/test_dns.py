@@ -60,6 +60,36 @@ class Tests(unittest.TestCase):
         dns.PROFILE.write_text(json.dumps(self.data))
         dns.ACTIVE.write_text(json.dumps(fixture()))
 
+    def test_smart_routing_roundtrip(self):
+        c = self.data["networkConfig"]["serviceData"]
+        c["inbounds"] = [{"tag": "tun-in", "protocol": "tun", "sniffing": {
+            "enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "fakedns"]}}]
+        rules = c["routing"]["rules"]
+        rules[-1:] = [
+            {"inboundTag": ["tun-in"], "outboundTag": "direct-out",
+             "ip": ["ext:geoip-only-cn-private.dat:" + key for key in ("cn", "private")]},
+            {"inboundTag": ["tun-in"], "balancerTag": "proxy-balancer"}]
+        dns.PROFILE.write_text(json.dumps(self.data))
+        dns.modify()
+        active = dns.read(dns.PROFILE)["networkConfig"]["serviceData"]
+        self.assertFalse(active["inbounds"][0]["sniffing"]["routeOnly"])
+        self.assertEqual(active["routing"]["domainStrategy"], "IPOnDemand")
+        self.assertEqual(active["routing"]["rules"], rules)
+        self.assertFalse(dns.prepare(active))
+        dns.modify(True)
+        self.assertEqual(dns.read(dns.PROFILE), self.data)
+        c["routing"]["domainStrategy"] = "AsIs"
+        dns.prepare(c)
+        self.assertTrue(c["inbounds"][0]["sniffing"]["routeOnly"])
+
+    def test_separate_outages(self):
+        guard = dns.Recovery()
+        for start in [0, 643, 1011, 1340]:
+            for i in range(4):
+                self.assertEqual(guard.failed({"chatgpt": "curl28"}, start + i*10), i == 3)
+            for delta in [50, 70]:
+                guard.failed(dict.fromkeys(dns.TARGETS, "200"), start + delta)
+
     def test_restore(self):
         dns.modify()
         self.assertTrue(dns.MARK.exists())
