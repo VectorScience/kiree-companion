@@ -1,0 +1,10 @@
+*.exe
+*.log
+*.path
+*.lnk
+*.json
+__pycache__/
+*.pyc
+smoke*
+.env*
+*.tmp
