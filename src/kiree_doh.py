@@ -4,6 +4,8 @@ import subprocess
 import ctypes
 import datetime
 import http.client
+import ipaddress
+from urllib.parse import urlsplit
 import json
 import os
 from pathlib import Path
@@ -160,44 +162,131 @@ def reload_if_needed(pid, force=False, running=lambda: True):
 TARGETS = {
     "google": "https://www.google.com/generate_204",
     "cloudflare": "https://www.cloudflare.com/cdn-cgi/trace",
+    "chatgpt": "https://chatgpt.com/robots.txt",
     "youtube": "https://www.youtube.com/generate_204",
 }
 
 
-def probe(url):
-    # Fresh Windows resolver + TCP + verified TLS. Ignore curlrc and HTTP proxies.
+CONTROLS = {
+    "domestic": "https://www.qq.com/robots.txt",
+    "ip_only": "https://1.1.1.1/cdn-cgi/trace",
+}
+
+
+def probe(url, address=None):
+    # Only the fixed public test destinations. No cookies, redirects or response bodies.
     curl = Path(os.environ["SystemRoot"]) / "System32/curl.exe"
-    result = subprocess.run(
-        [str(curl), "-q", "--noproxy", "*", "-4", "-s", "-m", "6", "-o", "NUL",
-         "-w", "%{http_code}", url], capture_output=True, timeout=9,
-        creationflags=subprocess.CREATE_NO_WINDOW)
-    return "curl" + str(result.returncode) if result.returncode else result.stdout.decode("ascii")
+    fmt = "%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_total} %{remote_ip}"
+    override = ["--resolve", f"{urlsplit(url).hostname}:443:{address}"] if address else []
+    try:
+        result = subprocess.run(
+            [str(curl), "-q", "--noproxy", "*", "-4", "-s", "-m", "6", "-o", "NUL",
+             "-w", fmt, *override, url], capture_output=True, timeout=9,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    fields = result.stdout.decode("ascii").split()
+    if len(fields) not in (5, 6):
+        return "invalid"
+    remote = fields.pop() if len(fields) == 6 else "-"
+    code, *times = fields
+    status = "curl" + str(result.returncode) if result.returncode else code
+    return status + "/" + "/".join(str(round(float(t) * 1000)) for t in times) + "/" + remote
 
 
-def check_tunnel():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(TARGETS)) as executor:
-        return dict(zip(TARGETS, executor.map(probe, TARGETS.values())))
+def check_tunnel(targets=None):
+    targets = targets or TARGETS
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as executor:
+        return dict(zip(targets, executor.map(probe, targets.values())))
+
+
+def reachable(sample):
+    code = sample.split("/", 1)[0]
+    return code.isdigit() and 100 <= int(code) <= 599
+
+
+def compare_address(name, sample):
+    """Keep SNI and certificate checks intact. Never change system DNS."""
+    url = TARGETS[name]
+    host = urlsplit(url).hostname
+    conn = http.client.HTTPSConnection("1.1.1.1", timeout=4)
+    try:
+        conn.request("GET", f"/dns-query?name={host}&type=A",
+                     headers={"Accept": "application/dns-json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return f"doh-http-{response.status}"
+        records = json.loads(response.read(65536)).get("Answer", [])
+        ips = [str(ipaddress.IPv4Address(r["data"])) for r in records if r["type"] == 1]
+        ips = [ip for ip in ips if ipaddress.ip_address(ip).is_global]
+        if not ips:
+            return "no-public-answer"
+        original = sample.split("/")[-1]
+        alternate = next((ip for ip in ips if ip != original), ips[0])
+        return f"original-in-answer={original in ips} pinned={probe(url, alternate)}"
+    except Exception as error:
+        return type(error).__name__
+    finally:
+        conn.close()
+
+
+def pool_snapshot():
+    """Aggregate only known public proxy endpoints, never store the full socket list."""
+    endpoints = {}
+    for index, item in enumerate(read(ACTIVE)["outbounds"], 1):
+        if item.get("protocol") != "vless":
+            continue
+        for server in item.get("settings", {}).get("vnext", []):
+            endpoints[f"{server['address']}:{server['port']}"] = index
+    command = Path(os.environ["SystemRoot"]) / "System32/netstat.exe"
+    data = subprocess.run([str(command), "-an", "-p", "TCP"], capture_output=True,
+                          timeout=4, creationflags=subprocess.CREATE_NO_WINDOW)
+    counts = {}
+    for line in data.stdout.decode("ascii", errors="ignore").splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[2] not in endpoints:
+            continue
+        if fields[3] in ("ESTABLISHED", "SYN_SENT"):
+            key = f"{endpoints[fields[2]]}:{fields[3]}"
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def diagnostics(results, stamp):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as workers:
+        controls = workers.submit(check_tunnel, CONTROLS)
+        tests = {k: workers.submit(compare_address, k, v)
+                 for k, v in results.items() if not reachable(v)}
+        try:
+            log(f"pool sockets {pool_snapshot()}")
+        except Exception as error:
+            log(f"pool snapshot unavailable {type(error).__name__}")
+        details = {k: f.result() for k, f in tests.items()}
+        if ACTIVE.exists() and ACTIVE.stat().st_mtime_ns == stamp:
+            log(f"controls {controls.result()} alternate {details}")
+
+
+RETRIES = 3
 
 
 class Recovery:
     def __init__(self):
-        self.failures = 0
+        self.streaks = {}
         self.last = float("-inf")
         self.attempts = []
-        self.reported = False
 
     def failed(self, results, now):
         self.attempts = [t for t in self.attempts if now - t < 1800]
-        # Even a 403 means the network and TLS worked. Avoid restarting on site errors.
-        if not results or any(r.isdigit() and 100 <= int(r) <= 599 for r in results.values()):
-            self.failures = 0
+        # Count each site separately. Do not combine rotating failures.
+        self.streaks = {name: self.streaks.get(name, 0) + 1
+                        for name, value in results.items()
+                        if value != "invalid" and not reachable(value)}
+        if max(self.streaks.values(), default=0) <= RETRIES:
             return False
-        self.failures += 1
-        if self.failures < 3 or now - self.last < 300 or len(self.attempts) >= 3:
+        if now - self.last < 300 or len(self.attempts) >= 3:
             return False
         self.attempts.append(now)
         self.last = now
-        self.failures = 0
         return True
 
 
@@ -215,6 +304,8 @@ def watch(pid):
     seen = loaded = None
     last_attempt = -100
     recovery = Recovery()
+    diagnostic = None
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     next_check = time.monotonic() + 15
     log("watching health + DoH")
     while running(500):
@@ -226,7 +317,8 @@ def watch(pid):
                 continue
             stamp = ACTIVE.stat().st_mtime_ns
             if stamp != loaded:
-                recovery.failures = 0
+                log("session configuration loaded")
+                recovery.streaks.clear()
                 next_check = time.monotonic() + 15
                 if prepare(read(ACTIVE)):
                     if not running(2000):
@@ -241,15 +333,20 @@ def watch(pid):
                 continue
             next_check = time.monotonic() + 20
             if agent("status", pid) != "connected":
-                recovery.failures = 0
+                recovery.streaks.clear()
                 continue
             results = check_tunnel()
+            log(f"probe status/dns/tcp/tls/total(ms)/ip {results}")
             if not running(0) or ACTIVE.stat().st_mtime_ns != stamp:
+                log("probe discarded: session changed")
                 continue
             reconnect = recovery.failed(results, time.monotonic())
-            if recovery.failures or reconnect or not recovery.reported:
-                log(f"tunnel {results} reconnect={reconnect}")
-            recovery.reported = not (recovery.failures or reconnect)
+            if any(n <= RETRIES for n in recovery.streaks.values()):
+                next_check = min(next_check, time.monotonic() + 4)
+            if recovery.streaks:
+                log(f"outage streaks={recovery.streaks} reconnect={reconnect}")
+                if not reconnect and (diagnostic is None or diagnostic.done()):
+                    diagnostic = executor.submit(diagnostics, results, stamp)
             if reconnect:
                 log("incident pool=%s targets=%s" % (
                     len([o for o in read(ACTIVE)["outbounds"] if o["tag"].startswith("proxy-out")]),
@@ -259,6 +356,7 @@ def watch(pid):
             log(type(error).__name__)
             if not running(5000):
                 break
+    executor.shutdown(wait=False, cancel_futures=True)
     log("stopped")
 
 
