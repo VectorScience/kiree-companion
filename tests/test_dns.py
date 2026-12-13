@@ -127,19 +127,19 @@ class Tests(unittest.TestCase):
         bad = {"a": "curl28", "b": "curl6", "c": "curl35"}
         for i in range(2):
             self.assertFalse(guard.failed(bad, i))
-        self.assertFalse(guard.failed(dict(bad, c="403"), 3))
-        for i in (4, 5):
+        self.assertFalse(guard.failed({"c": "403"}, 3))
+        for i in (4, 5, 6):
             self.assertFalse(guard.failed(bad, i))
-        self.assertTrue(guard.failed(bad, 6))
-        for i in (7, 8, 9, 305):
+        self.assertTrue(guard.failed(bad, 7))
+        for i in (8, 9, 10, 306):
             self.assertFalse(guard.failed(bad, i))
-        self.assertTrue(guard.failed(bad, 306))
+        self.assertTrue(guard.failed(bad, 307))
 
     def test_recovery_budget(self):
         guard = dns.Recovery()
         attempts = [i for i in range(0, 1800, 20) if guard.failed({"x": "curl28"}, i)]
-        self.assertEqual(attempts, [40, 340, 640])
-        self.assertTrue(guard.failed({"x": "curl28"}, 1840))
+        self.assertEqual(attempts, [60, 360, 660])
+        self.assertTrue(guard.failed({"x": "curl28"}, 1860))
 
     def test_manual_disconnect_wins(self):
         with patch.object(dns, "agent", side_effect=["connected", "disconnected"]) as call:
@@ -155,6 +155,50 @@ class Tests(unittest.TestCase):
             dns.reload_if_needed(123, force=True)
             self.assertEqual([c.args[0] for c in call.call_args_list],
                              ["status", "status", "disconnect", "connect", "status"])
+
+
+class ProbeTests(unittest.TestCase):
+    def test_one_success_does_not_mask_outage(self):
+        r = {"google": "curl28/1/2/0/6000", "youtube": "curl6/0/0/0/1",
+             "chatgpt": "curl35/2/3/0/8", "cloudflare": "200/1/2/3/4"}
+        guard = dns.Recovery()
+        self.assertEqual([guard.failed(r, i) for i in range(4)], [False] * 3 + [True])
+
+    def test_one_persistent_site_with_three_retries(self):
+        guard = dns.Recovery()
+        r = dict(g="204", y="curl28/5/6/0/6000/142.251.151.4", c="200", a="403")
+        self.assertEqual([guard.failed(r, i) for i in range(4)], [False] * 3 + [True])
+
+    def test_alternating_targets_never_accumulate(self):
+        guard = dns.Recovery()
+        for i in range(10):
+            r = {"a": "200", "b": "200"}
+            r["ab"[i % 2]] = "curl28"
+            self.assertFalse(guard.failed(r, i))
+
+    def test_retry_success_clears_only_that_site(self):
+        guard = dns.Recovery()
+        guard.failed({"a": "curl6", "b": "curl28"}, 0)
+        guard.failed({"a": "401", "b": "curl28"}, 1)
+        self.assertEqual(guard.streaks, {"b": 2})
+
+    def test_alternate_uses_same_hostname(self):
+        with patch.object(dns.http.client, "HTTPSConnection") as connection, patch.object(
+                dns, "probe", return_value="204") as probe:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"Answer":[{"type":1,"data":"127.0.0.1"},{"type":1,"data":"8.8.8.8"}]}'
+            self.assertIn("pinned=204", dns.compare_address("google", "curl28/1/2/0/6000/1.2.3.4"))
+            probe.assert_called_once_with(dns.TARGETS["google"], "8.8.8.8")
+
+    def test_bad_probe_tool_is_not_an_outage(self):
+        guard = dns.Recovery()
+        for i in range(6):
+            self.assertFalse(guard.failed(dict.fromkeys("abcd", "invalid"), i))
+
+    def test_controls_are_not_votes(self):
+        self.assertFalse(set(dns.CONTROLS) & set(dns.TARGETS))
+        self.assertEqual(len(dns.TARGETS), 4)
 
 
 if __name__ == "__main__":
