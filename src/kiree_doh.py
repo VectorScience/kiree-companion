@@ -1,4 +1,6 @@
 """Per-user Kiree DoH adapter. Never persist the account or node configuration."""
+import concurrent.futures
+import subprocess
 import ctypes
 import datetime
 import http.client
@@ -51,12 +53,47 @@ def patch(config, undo=False):
     return True
 
 
+def pool(config, undo=False):
+    """Only the stock multi-node Kiree pool, never a manually selected server."""
+    groups = config["routing"].get("balancers", [])
+    nodes = [x for x in config["outbounds"] if x["tag"].startswith("proxy-out")]
+    if len(nodes) < 2 or len(groups) != 1:
+        return False
+    group = groups[0]
+    obs = config.get("observatory", {})
+    if not (group.get("tag") == "proxy-balancer" and group.get("selector") == ["proxy-out"]
+            and obs.get("subjectSelector") == ["proxy-out"]
+            and obs.get("probeUrl") == "https://www.google.com/generate_204"
+            and any(x["tag"] == "block-out" and x["protocol"] == "blackhole"
+                    for x in config["outbounds"])
+            and any(x["tag"] == "proxy-out-1" for x in nodes)):
+        return False
+    stock = ({"type": "random"}, "proxy-out-1", False, "30s")
+    healthy = ({"type": "leastPing"}, "block-out", True, "20s")
+    observed = (group.get("strategy"), group.get("fallbackTag"),
+                obs.get("enableConcurrency"), obs.get("probeInterval"))
+    if observed != (healthy if undo else stock):
+        return False
+    group["strategy"], group["fallbackTag"], obs["enableConcurrency"], obs["probeInterval"] = (
+        stock if undo else healthy)
+    return True
+
+
+def prepare(config):
+    dns_changed = patch(config)
+    return pool(config) or dns_changed
+
+
 def modify(undo=False):
-    if undo and not MARK.exists():
+    pool_mark = HOME / "pool-managed"
+    if undo and not (MARK.exists() or pool_mark.exists()):
         return
     original = PROFILE.read_bytes()
     data = json.loads(original)
-    if not patch(data["networkConfig"]["serviceData"], undo):
+    config = data["networkConfig"]["serviceData"]
+    dns_changed = (not undo or MARK.exists()) and patch(config, undo)
+    pool_changed = (not undo or pool_mark.exists()) and pool(config, undo)
+    if not (dns_changed or pool_changed):
         return
     with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as f:
         tmp = Path(f.name)
@@ -64,10 +101,12 @@ def modify(undo=False):
         tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf8")
         if PROFILE.read_bytes() != original:
             raise RuntimeError("Profile updated concurrently")
-        if not undo:
+        if not undo and dns_changed:
             MARK.touch()
+        if not undo and pool_changed:
+            pool_mark.touch()
         os.replace(tmp, PROFILE)
-        log("restored" if undo else "DoH applied")
+        log("restored" if undo else f"profile update dns={dns_changed} pool={pool_changed}")
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -89,27 +128,77 @@ def agent(action, pid):
         conn.close()
 
 
-def reload_if_needed(pid):
+def reload_if_needed(pid, force=False, running=lambda: True):
+    stamp = ACTIVE.stat().st_mtime_ns
     before = read(ACTIVE)
-    if not patch(before) or agent("status", pid) != "connected":
+    if (not prepare(before) and not force) or agent("status", pid) != "connected":
         return
     modify()
     service = read(PROFILE)["networkConfig"]["serviceData"]
-    if any(service[k] != before[k] for k in ("routing", "dns")):
+    if any(service.get(k) != before.get(k) for k in ("routing", "dns", "observatory")):
         raise ValueError("Profile changed")
+    if not running() or ACTIVE.stat().st_mtime_ns != stamp or agent("status", pid) != "connected":
+        return
     agent("disconnect", pid)
     try:
+        if not running():
+            return
         agent("connect", pid)
         after = read(ACTIVE)
         if agent("status", pid) != "connected" or any(
-                after[k] != before[k] for k in ("routing", "dns")):
+                after.get(k) != before.get(k) for k in ("routing", "dns", "observatory")):
             raise RuntimeError("Reload verification failed")
-        log("reconnected with original routing")
+        log("reconnected, verified rules/DNS/observation")
     except Exception:
-        modify(True)
-        if agent("status", pid) == "disconnected":
+        if not force:
+            modify(True)
+        if running() and agent("status", pid) == "disconnected":
             agent("connect", pid)
         raise
+
+
+TARGETS = {
+    "google": "https://www.google.com/generate_204",
+    "cloudflare": "https://www.cloudflare.com/cdn-cgi/trace",
+    "youtube": "https://www.youtube.com/generate_204",
+}
+
+
+def probe(url):
+    # Fresh Windows resolver + TCP + verified TLS. Ignore curlrc and HTTP proxies.
+    curl = Path(os.environ["SystemRoot"]) / "System32/curl.exe"
+    result = subprocess.run(
+        [str(curl), "-q", "--noproxy", "*", "-4", "-s", "-m", "6", "-o", "NUL",
+         "-w", "%{http_code}", url], capture_output=True, timeout=9,
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    return "curl" + str(result.returncode) if result.returncode else result.stdout.decode("ascii")
+
+
+def check_tunnel():
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(TARGETS)) as executor:
+        return dict(zip(TARGETS, executor.map(probe, TARGETS.values())))
+
+
+class Recovery:
+    def __init__(self):
+        self.failures = 0
+        self.last = float("-inf")
+        self.attempts = []
+        self.reported = False
+
+    def failed(self, results, now):
+        self.attempts = [t for t in self.attempts if now - t < 1800]
+        # Even a 403 means the network and TLS worked. Avoid restarting on site errors.
+        if not results or any(r.isdigit() and 100 <= int(r) <= 599 for r in results.values()):
+            self.failures = 0
+            return False
+        self.failures += 1
+        if self.failures < 3 or now - self.last < 300 or len(self.attempts) >= 3:
+            return False
+        self.attempts.append(now)
+        self.last = now
+        self.failures = 0
+        return True
 
 
 def watch(pid):
@@ -125,27 +214,48 @@ def watch(pid):
         return kernel.WaitForSingleObject(ctypes.c_void_p(handle), ms) == 258
     seen = loaded = None
     last_attempt = -100
-    log("watching")
+    recovery = Recovery()
+    next_check = time.monotonic() + 15
+    log("watching health + DoH")
     while running(500):
         try:
             if PROFILE.exists() and PROFILE.stat().st_mtime_ns != seen:
                 modify()
                 seen = PROFILE.stat().st_mtime_ns
-            if not ACTIVE.exists() or ACTIVE.stat().st_mtime_ns == loaded:
+            if not ACTIVE.exists():
                 continue
             stamp = ACTIVE.stat().st_mtime_ns
-            if patch(read(ACTIVE)):
-                if not running(2000):
-                    break
-                if ACTIVE.stat().st_mtime_ns != stamp:
-                    continue
-                if time.monotonic() - last_attempt < 60:
-                    continue
-                last_attempt = time.monotonic()
-                reload_if_needed(pid)
-            loaded = ACTIVE.stat().st_mtime_ns
+            if stamp != loaded:
+                recovery.failures = 0
+                next_check = time.monotonic() + 15
+                if prepare(read(ACTIVE)):
+                    if not running(2000):
+                        break
+                    if ACTIVE.stat().st_mtime_ns != stamp or time.monotonic() - last_attempt < 60:
+                        continue
+                    last_attempt = time.monotonic()
+                    reload_if_needed(pid, running=lambda: running(0))
+                loaded = ACTIVE.stat().st_mtime_ns
+                continue
+            if time.monotonic() < next_check:
+                continue
+            next_check = time.monotonic() + 20
+            if agent("status", pid) != "connected":
+                recovery.failures = 0
+                continue
+            results = check_tunnel()
+            if not running(0) or ACTIVE.stat().st_mtime_ns != stamp:
+                continue
+            reconnect = recovery.failed(results, time.monotonic())
+            if recovery.failures or reconnect or not recovery.reported:
+                log(f"tunnel {results} reconnect={reconnect}")
+            recovery.reported = not (recovery.failures or reconnect)
+            if reconnect:
+                log("incident pool=%s targets=%s" % (
+                    len([o for o in read(ACTIVE)["outbounds"] if o["tag"].startswith("proxy-out")]),
+                    len(results)))
+                reload_if_needed(pid, force=True, running=lambda: running(0))
         except Exception as error:
-            # Never print profile content, URLs or response bodies.
             log(type(error).__name__)
             if not running(5000):
                 break
