@@ -1,128 +1,140 @@
-# 从网卡到代理：Windows 怎样把数据送到服务器
+# How Windows routes traffic through network adapters, TUN, and proxies
 
-为什么开着 Kiree，飞书会议仍能直连，而 Codex 可以通过代理访问海外服务？要回答这个问题，先区分两个决定。
+**English** · [简体中文](networking.zh-CN.md) · [Back to the README](../README.md)
 
-1. **Windows 选择网络接口**，决定把一个 IP 数据包交给 WLAN、以太网还是 TUN。
-2. **代理程序选择出口**。如果数据包进入 Kiree 的 TUN，Xray 就按规则决定直连、交给远端代理节点，或阻止这次通信。
+How can Feishu receive meeting audio directly over Wi-Fi while Codex uses a proxy on the same computer? Two decisions determine the path.
 
-这两个决定可以同时成立。一条连接可以先经过 TUN，再由 Xray 直连目标。另一条连接可以经过远端代理，但仍由同一块 Wi-Fi 网卡把数据发出电脑。
+1. **Windows selects an interface.** It sends each IP packet to an interface such as Wi-Fi, Ethernet, or TUN.
+2. **Xray selects an outbound route.** For traffic that reaches Kiree’s TUN interface, Xray applies rules to connect directly, forward through a proxy server, or block the connection.
 
-本文以 Windows、Kiree Smart China 和本仓库的 Companion 配置为例。图中只画出发送方向，省略了路由器和运营商网络。其他客户端的分流规则可能不同。
+A connection can enter TUN and still reach its destination directly. A proxied connection can leave the computer through the same Wi-Fi adapter. To tell the paths apart, identify the destination of the traffic leaving the computer.
 
-## 一、先看三条可能的路径
+This guide uses Kiree’s Smart China mode with Companion on Windows. Other clients may use different rules. The diagram shows outbound traffic and omits routers and carrier networks.
+
+## Three common paths
 
 ```mermaid
 flowchart TD
-    A["应用发出 IP 数据包"] --> W{"Windows 选择接口"}
-    W -->|"路径 1"| N["物理网卡"]
-    W -->|"路径 2、3"| T["TUN 虚拟网卡"]
-    T --> X{"Xray 匹配规则"}
-    X -->|"路径 2 · 直连目标"| D["建立到目标的连接"]
-    X -->|"路径 3 · 经代理"| P["建立到代理节点的连接"]
-    X -->|"阻止"| B["停止转发"]
+    A["Application sends an IP packet"] --> W{"Windows selects an interface"}
+    W -->|"Path 1"| N["Physical adapter"]
+    W -->|"Paths 2 and 3"| T["TUN virtual interface"]
+    T --> X{"Xray applies routing rules"}
+    X -->|"Path 2 · Direct"| D["Connect to the destination"]
+    X -->|"Path 3 · Proxy"| P["Connect to the proxy server"]
+    X -->|"Block"| B["Stop forwarding"]
     D --> N
     P --> N
-    N -->|"路径 1、2"| S["目标服务器"]
-    N -->|"路径 3"| R["远端代理节点"]
+    N -->|"Paths 1 and 2"| S["Destination server"]
+    N -->|"Path 3"| R["Remote proxy server"]
     R --> S
 ```
 
-| 路径 | 谁负责向外发送 | 从电脑发出的流量以谁为目标 | 经过远端代理吗 |
+| Path | Who opens the outbound connection? | Destination as traffic leaves the computer | Remote proxy? |
 |---|---|---|---|
-| 1. 应用直接联网 | 应用通过 Windows 网络栈发送 | 目标服务器 | 否 |
-| 2. TUN 接管后直连 | Xray | 目标服务器 | 否 |
-| 3. TUN 接管后代理 | Xray | 代理节点，再由节点访问目标 | 是 |
+| 1. Application connects directly | Application through Windows | Destination server | No |
+| 2. Direct after TUN | Xray | Destination server | No |
+| 3. Proxy after TUN | Xray | Proxy server, which forwards traffic to the destination | Yes |
 
-这里的“直连”只表示没有使用远端代理节点。**直连也能访问境外服务器，国内服务器也可以通过代理访问。** 要判断“走国内吗”，需要分别确认出口路径和服务器地址。
+Here, **direct** means the connection uses no remote proxy. A direct connection can reach a server abroad. A proxy can reach a server in mainland China. The route and the server’s location are separate questions.
 
-## 二、网卡、IP 地址和端口各管什么
+## Adapters, IP addresses, and ports
 
-物理网卡负责把数据传到本地网络。无线网卡用无线信号与接入点通信，有线网卡通过网线与交换机或路由器通信。Windows 把可以收发数据的端点称为**网络接口**。物理网卡和软件创建的虚拟网卡都会出现在接口列表里。
+A physical adapter exchanges data with the local network. A Wi-Fi adapter communicates with an access point by radio. An Ethernet adapter usually connects to a switch or router by cable. Windows exposes both physical adapters and software-created endpoints as network interfaces.
 
-假设浏览器通过 TCP 访问一个 HTTPS 网站，连接可以写成下面这样。地址仅用于示例。
+Consider a browser connecting to an HTTPS site over TCP. The addresses below are examples.
 
 ```text
-协议       本机 IP       本机端口        目标 IP          目标端口
-TCP        192.168.1.8   53142     →    203.0.113.20     443
+Protocol   Local IP      Local port      Remote IP       Remote port
+TCP        192.168.1.8   53142       →   203.0.113.20    443
 ```
 
-- **IP 地址**用于定位通信的两端。一台电脑可以有多个接口，一个接口也可以有多个地址。
-- **端口**用于区分同一地址上的通信。浏览器通常由系统分配临时端口，服务器在约定端口接收请求。
-- **协议**规定怎样传输。TCP 提供可靠、有序的字节流。UDP 按数据报发送，应用可以自行处理丢包和延迟。实时会议常用 UDP，也可能切换到 TCP。
+- **IP addresses** identify the endpoints for routing. A computer can have several interfaces, each with multiple addresses.
+- **Ports** distinguish conversations at an address. Windows typically assigns the browser a temporary port. The server listens on a known port.
+- **Transport protocols** define how data travels. TCP provides a reliable, ordered byte stream. UDP sends individual datagrams and lets the application handle loss and delay. Meeting apps often use UDP and may switch to TCP.
 
-Windows 查询**路由表**决定下一步交给谁。通常先选与目标地址匹配得最具体的路由。若匹配长度相同，再比较路由和接口的综合成本。应用绑定的地址或接口也会限制可用路径。
+Windows consults its **routing table**. It normally prefers the most specific matching destination prefix. For equally specific routes, it compares the combined route and interface metrics. Applications can also constrain the choice by binding to a source address or interface.
 
-例如，本机有一条通往家庭局域网 `192.168.1.0/24` 的路由和一条覆盖全部 IPv4 地址的默认路由 `0.0.0.0/0`。访问打印机 `192.168.1.30` 时，前者匹配得更具体。访问其他地址时，如果没有更具体的路由，系统才使用默认路由。
+For example, a home network might have a route for `192.168.1.0/24` and a default IPv4 route for `0.0.0.0/0`. The printer at `192.168.1.30` matches both. The local route wins because it specifies more address bits. The default route handles destinations with no more specific match.
 
-## 三、TUN 怎样接管流量
+## How TUN receives packets
 
-TUN 是软件提供的虚拟网络接口。Windows 可以像向普通接口一样把 IP 数据包交给它。区别在于，接收这些包的是本机程序。以 Kiree 为例，Xray 读取数据包、识别连接、执行分流，再将响应通过 TUN 交还 Windows。
+TUN is a virtual network interface that exchanges IP packets with a local program. Windows routes packets to the interface. In Kiree, Xray reads those packets, identifies the connection, applies routing rules, and returns response packets to Windows through TUN.
 
-启用 TUN 时，客户端通常会修改路由，让符合条件的流量进入这个接口。因此，即使应用没有代理设置，它的流量也可能进入 TUN。局域网例外、专用路由和应用指定的接口都可能让部分流量走其他路径。
+A TUN client typically installs routes that capture selected traffic. Applications can use this path without explicit proxy support. Local network exceptions, more specific routes, or an application’s interface selection can send some traffic elsewhere.
 
-Xray 自己发往代理节点的连接也需要路由。客户端必须让这些连接能从底层网络出去，否则它可能再次接管自己发出的包，造成循环。两个 TUN 客户端同时工作时，还可能互相接管流量或争用 DNS。排查时，先确认每条路由指向哪个接口。
+Xray also needs a route to its own proxy server. If the client repeatedly captures its own outbound packets, traffic can loop. Two active TUN clients may capture each other’s connections or compete for DNS queries. Check which interface owns each relevant route before changing settings.
 
-## 四、系统代理和 TUN 为什么会产生不同的故障
+## Why proxy settings and TUN can fail independently
 
-**代理**是替应用向目标转发通信的程序。应用可以主动连接代理，也可以由 TUN 把流量交给代理程序。
+A proxy forwards communication on an application’s behalf. Applications can contact a proxy explicitly, or TUN can deliver their packets to a local proxy engine.
 
-| 方式 | 应用首先把请求发给谁 | 适用范围 |
+| Mechanism | Where the application sends traffic first | Scope |
 |---|---|---|
-| Windows 系统代理 | 系统设置中指定的代理地址 | 读取并采用该设置的应用 |
-| `HTTPS_PROXY` 等环境变量 | 变量指定的代理地址 | 支持这些变量并继承相应环境的进程 |
-| TUN 模式 | 应用通常仍以目标服务器为目的地 | Windows 路由到 TUN 的 IP 流量 |
+| Windows system proxy | Proxy address in Windows settings | Applications that honor those settings |
+| Environment variables such as `HTTPS_PROXY` | Proxy address in the variable | Processes that inherit and use the variable |
+| TUN | Usually the original destination IP | IP traffic Windows routes into TUN |
 
-假设某个进程启动时继承了 `HTTPS_PROXY=http://127.0.0.1:7890`。`127.0.0.1` 是本机回环地址。该进程会先联系本机的 7890 端口。如果 Clash 已退出，端口没有程序监听，Windows 就可能返回“目标计算机积极拒绝”。此时请求还没到海外服务器。另一个没有使用这个代理地址的浏览器仍然可能正常联网。
+Suppose a process inherits `HTTPS_PROXY=http://127.0.0.1:7890`. The address `127.0.0.1` refers to the local computer. If Clash exits and nothing listens on port 7890, Windows may report “connection refused” before the request reaches the remote service. A browser using a different path can still work.
 
-Companion 的启动入口只清理自己启动的进程树中的代理变量。它无法修改已经运行的 Codex 所继承的环境。示例中的端口也不代表本机当前设置。
+Companion clears proxy variables only for processes it launches. An existing Codex process keeps its own environment. The port above is illustrative.
 
-## 五、DNS 怎样影响国内外分流
+## How DNS affects routing
 
-应用通常知道域名，例如 `chatgpt.com`。DNS 负责查找对应的 IP 地址。一个域名可以返回多个地址，内容分发网络（CDN）还会根据地区和负载调整结果。
+Applications usually start with a domain name such as `chatgpt.com`. DNS translates the name into one or more IP addresses. A content delivery network (CDN) may return different addresses depending on location and load.
 
-在本项目的 Smart China 配置中，处理一条可识别域名的 HTTPS 连接时，主要步骤如下。
+For an HTTPS connection with a visible hostname, the managed Smart China profile works as follows.
 
-1. 应用获得一个 IP 地址并发起连接。Windows 根据路由决定是否交给 TUN。
-2. 如果连接进入 TUN，Xray 可以从可见的 TLS 握手信息中识别目标域名。这个过程称为嗅探，不需要解密网页正文。
-3. `routeOnly=false` 允许 Xray 将识别出的域名作为实际目标。即使应用拿到错误的 IP，Xray 仍有机会按域名重新连接。
-4. `IPOnDemand` 让 Xray 在匹配需要 IP 的规则时解析域名。这样，国内地址和私有地址仍有机会命中直连规则，其他符合默认规则的连接交给代理节点。
+1. The application obtains an IP address and connects. Windows decides whether the packets enter TUN.
+2. For traffic entering TUN, Xray can inspect the visible hostname in the TLS handshake. This is called sniffing. It does not require decrypting page content.
+3. With `routeOnly=false`, Xray can use the detected hostname as the actual destination. This can correct a connection that started with a wrong address.
+4. With `IPOnDemand`, Xray resolves the hostname when a rule needs an IP address. Mainland Chinese and private addresses can then match the direct rule. The default rule sends remaining eligible traffic to the proxy pool.
 
-这解释了为什么这两个设置要配合使用。只启用域名替换时，如果规则检查的是 IP，而此时只有域名，连接可能跳过国内 IP 规则，落到默认代理出口。
+These settings work together. If Xray replaces the target with a hostname but has no address when it evaluates an IP rule, a request can miss the direct rule and reach the default proxy route.
 
-**加密 DNS（DoH）**通过 HTTPS 传送 DNS 查询和应答，保护客户端到解析服务之间的通信。它无法保证上游答案一定正确，也无法自动覆盖所有应用自带的解析器。清空 DNS 缓存只会丢弃旧答案。下一次查询如果仍走有问题的路径，故障就可能再次出现。
+**DNS over HTTPS (DoH)** protects queries and responses in transit between the client and resolver. The resolver can still return an incorrect answer. Applications may also use their own resolvers. Clearing the cache discards old answers, but the same problem can recur on the next lookup.
 
-如果应用只使用 IP、握手隐藏了域名，或者流量根本没有进入 TUN，上述域名纠正机制就可能不起作用。普通 UDP 音视频流也不能直接套用 HTTPS 的判断方法。
+Hostname correction requires a detectable name and a connection that reaches TUN. An IP-only connection or a hidden hostname can prevent correction. For UDP audio and video, check the media engine’s connection statistics.
 
-## 六、实测案例：飞书会议到底走哪条路
+## How Feishu selects a meeting interface
 
-本机实测中，飞书同时在 WLAN、Kiree TUN 和其他虚拟接口上绑定了 UDP 端口。仅看端口列表，只能证明应用准备在这些接口上通信。
+In a local test, Feishu bound UDP ports on Wi-Fi, Kiree TUN, and other virtual interfaces. A binding shows that the application can use the interface. It does not establish which interface carries media.
 
-进一步检查发现，加载音视频引擎的进程是 `Feishu.exe`。RTC 日志记录了选中的连接，并给出了实际接收的实时传输协议（RTP）包数。
+The process that loaded the real-time communication (RTC) engine was `Feishu.exe`. Its log recorded the selected connection and the number of Real-time Transport Protocol (RTP) packets received.
 
-连续两次采样显示，WLAN 接口上同一 UDP 端口的累计 RTP 接收量从 35,553 个包增至 35,654 个包。结合选中连接的记录，可以判断**观测到的媒体流通过 WLAN 接收**。TUN 端口只有绑定记录，无法据此认定媒体流经过了代理。
+Two consecutive samples for the same Wi-Fi UDP port showed the receive counter rising from 35,553 to 35,654 packets. Together with the selected connection record, the increase supports the conclusion that **the observed media stream arrived over Wi-Fi**. The TUN bindings alone gave no evidence of media reception.
 
-这些数据没有确定远端媒体服务器的地理位置，也不能代表发言、屏幕共享或下一场会议的路径。会议软件可能在网络变化后重新选择接口。
+The samples do not establish the remote server’s location, the path used for outgoing speech or screen sharing, or the route of a future meeting. The app can switch interfaces as network conditions change.
 
-## 七、自己验证时，按问题选择证据
+## Check the path
 
-在 Windows PowerShell 中运行以下只读命令。每一步回答不同的问题。
+Choose a read-only PowerShell command based on the question you need to answer.
 
-| 想确认什么 | 命令 | 应当查看什么 |
+| Question | Command | Evidence |
 |---|---|---|
-| 本机有哪些接口和 IPv4 地址 | `Get-NetIPAddress -AddressFamily IPv4` | 接口名称、接口编号和本地地址 |
-| Windows 有哪些 IPv4 路由 | `route print -4` | 目标网段、下一跳、接口和成本 |
-| 系统预计怎样访问某个 IP | `Find-NetRoute -RemoteIPAddress 1.1.1.1` | 预计使用的源地址和接口。请换成实际目标 IP |
-| 哪个进程持有 TCP 连接 | `Get-NetTCPConnection -State Established` | 本地地址、远端地址和进程 ID |
-| 哪个进程绑定了 UDP 端口 | `Get-NetUDPEndpoint` | 本地地址、端口和进程 ID。此命令不显示实际媒体流量 |
-| 本机缓存了哪些域名答案 | `Get-DnsClientCache` | 域名、记录值和剩余生存时间。缓存本身不能证明答案来自哪个服务器 |
+| Which interfaces have IPv4 addresses? | `Get-NetIPAddress -AddressFamily IPv4` | Interface names, indexes, and local addresses |
+| Which IPv4 routes exist? | `route print -4` | Destination prefixes, next hops, interfaces, and metrics |
+| Which route would Windows normally choose? | `Find-NetRoute -RemoteIPAddress 1.1.1.1` | Expected source address and interface. Substitute the target IP. |
+| Which process owns a TCP connection? | `Get-NetTCPConnection -State Established` | Local and remote addresses and process ID |
+| Which process bound a UDP port? | `Get-NetUDPEndpoint` | Local address, port, and process ID. No media counters. |
+| Which DNS answers are cached? | `Get-DnsClientCache` | Names, records, and remaining lifetime. The cache alone cannot identify the resolver. |
 
-在仓库根目录运行 `python tests/app_routes.py` 可以检查微信、飞书和会议引擎。判断会议流量时，先核对日志时间，再观察同一接口和端口的 RTP 计数是否持续增加。若没有新样本，应记录为“未确认”。
+Run `python tests/app_routes.py` from the repository root to inspect WeChat, Feishu, and the meeting engine. Check that log samples are current and compare RTP counters for the same interface and port. Without fresh samples, the result is inconclusive.
 
-**最后再区分网络可达和业务可用。** 例如，未登录的请求收到 HTTP 401，说明相应服务器已经作出 HTTP 响应。它不能证明登录有效、Codex 推理请求成功或长连接稳定。诊断时应继续检查用户实际使用的操作。
+| Output | Interpretation |
+|---|---|
+| `physical` | The app uses a source address on a physical adapter. |
+| `TUN/direct-match` | Xray has a simultaneous physical connection to the same IP and port. This supports a direct route but cannot uniquely identify the session. |
+| `unconfirmed` | The available evidence cannot establish the outbound path. A fresh DNS lookup may have changed the destination. |
+| `CN` or `outside-CN` | Kiree’s local GeoIP classification of the target address. It cannot prove the route or physical server location. |
+| `NOT OBSERVED` | No matching TCP connection appeared in the snapshot. Check UDP bindings and media statistics separately. |
 
-## 参考资料
+The script tries to read send and receive counters from local Feishu RTC logs. A binding without matching counters leaves the media path unverified. Shared Feishu processes can also carry chat traffic.
 
-- [Microsoft Learn · Windows route 命令](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/route_ws2008) 介绍路由表字段和路由选择。
-- [Linux 内核文档 · TUN/TAP](https://docs.kernel.org/networking/tuntap.html) 说明 TUN 如何在网络栈和用户程序间交换 IP 包。本文只引用其通用原理。
-- [Xray · 入站配置](https://xtls.github.io/config/inbound.html) 和 [路由配置](https://xtls.github.io/config/routing.html) 说明嗅探、目标替换与域名解析策略。
-- [IETF RFC 8484 · DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) 定义通过 HTTPS 传输 DNS 消息的方法。
+**Check service functionality separately.** An HTTP 401 response to an unauthenticated request shows that a server answered. It does not confirm valid credentials, successful Codex inference, or a stable long-lived connection. Test the operation that originally failed.
+
+## References
+
+- [Microsoft Learn · Windows route command](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/route_ws2008) covers routing table fields and route selection.
+- [Linux kernel documentation · TUN/TAP](https://docs.kernel.org/networking/tuntap.html) describes the general exchange of IP packets between a network stack and a user program. Windows implementation details differ.
+- [Xray inbound configuration](https://xtls.github.io/config/inbound.html) and [routing configuration](https://xtls.github.io/config/routing.html) explain sniffing, destination replacement, and name resolution.
+- [IETF RFC 8484 · DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) specifies how to carry DNS messages over HTTPS.
