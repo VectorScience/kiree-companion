@@ -2,6 +2,8 @@
 
 给 Windows 版 Kiree 增加代理环境隔离、关闭到托盘、按规则分流的加密 DNS 和连接恢复。独立运行，不修改 Kiree 安装文件。适配基线为 Kiree 1.1.5+47 的 Smart China 配置。
 
+想了解网络原理、代理和 TUN 规则，请看[这个文档](docs/networking.md)。
+
 ## 换电脑安装
 
 1. 在 Windows 10 22H2 或 Windows 11 x64 安装官方 Kiree，登录并选择 Smart China，连接一次生成配置，随后断开并彻底退出。退出其他版本的托盘助手。
