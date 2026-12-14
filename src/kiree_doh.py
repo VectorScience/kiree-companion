@@ -127,7 +127,8 @@ def prepare(config):
 def modify(undo=False):
     pool_mark = HOME / "pool-managed"
     route_mark = HOME / "route-managed"
-    if undo and not (MARK.exists() or pool_mark.exists() or route_mark.exists()):
+    markers = (MARK, pool_mark, route_mark)
+    if undo and not any(m.exists() for m in markers):
         return
     original = PROFILE.read_bytes()
     data = json.loads(original)
@@ -135,7 +136,11 @@ def modify(undo=False):
     dns_changed = (not undo or MARK.exists()) and patch(config, undo)
     pool_changed = (not undo or pool_mark.exists()) and pool(config, undo)
     route_changed = (not undo or route_mark.exists()) and smart_route(config, undo)
-    if not (dns_changed or pool_changed or route_changed):
+    changes = (dns_changed, pool_changed, route_changed)
+    if not any(changes):
+        if undo:
+            for marker in markers:
+                marker.unlink(missing_ok=True)
         return
     with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as f:
         tmp = Path(f.name)
@@ -143,13 +148,21 @@ def modify(undo=False):
         tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf8")
         if PROFILE.read_bytes() != original:
             raise RuntimeError("Profile updated concurrently")
-        if not undo and dns_changed:
-            MARK.touch()
-        if not undo and pool_changed:
-            pool_mark.touch()
-        if not undo and route_changed:
-            route_mark.touch()
-        os.replace(tmp, PROFILE)
+        created = []
+        try:
+            if not undo:
+                for marker, changed in zip(markers, changes):
+                    if changed and not marker.exists():
+                        marker.touch(exist_ok=False)
+                        created.append(marker)
+            os.replace(tmp, PROFILE)
+        except Exception:
+            for marker in created:
+                marker.unlink(missing_ok=True)
+            raise
+        if undo:
+            for marker in markers:
+                marker.unlink(missing_ok=True)
         log("restored" if undo else f"profile update dns={dns_changed} pool={pool_changed} route={route_changed}")
     finally:
         tmp.unlink(missing_ok=True)
@@ -172,31 +185,54 @@ def agent(action, pid):
         conn.close()
 
 
-def reload_if_needed(pid, force=False, running=lambda: True):
+def reload_if_needed(pid, force=False, running=lambda: True, on_attempt=lambda: None):
     stamp = ACTIVE.stat().st_mtime_ns
     before = read(ACTIVE)
     if (not prepare(before) and not force) or agent("status", pid) != "connected":
         return
     modify()
-    service = read(PROFILE)["networkConfig"]["serviceData"]
+    snapshot = PROFILE.read_bytes()
+    service = json.loads(snapshot)["networkConfig"]["serviceData"]
     if not matches(service, before):
         raise ValueError("Profile changed")
     if not running() or ACTIVE.stat().st_mtime_ns != stamp or agent("status", pid) != "connected":
         return
+    if PROFILE.read_bytes() != snapshot:
+        return
+    on_attempt()
     agent("disconnect", pid)
+    connected = False
     try:
         if not running():
             return
         agent("connect", pid)
+        connected = True
         after = read(ACTIVE)
         if agent("status", pid) != "connected" or not matches(after, before):
             raise RuntimeError("Reload verification failed")
         log("reconnected, verified rules/DNS/observation/sniffing")
     except Exception:
+        # Never overwrite a newer profile or redial after a manual disconnect.
+        if not running() or PROFILE.read_bytes() != snapshot:
+            raise
         if not force:
             modify(True)
-        if running() and agent("status", pid) == "disconnected":
+        restored = read(PROFILE)["networkConfig"]["serviceData"]
+        state = agent("status", pid)
+        if state == "connected":
+            agent("disconnect", pid)
+        elif state != "disconnected" or connected:
+            raise
+        if running() and matches(read(PROFILE)["networkConfig"]["serviceData"], restored):
             agent("connect", pid)
+            try:
+                if agent("status", pid) != "connected" or not matches(read(ACTIVE), restored):
+                    raise RuntimeError("Rollback verification failed")
+            except Exception:
+                if running() and agent("status", pid) == "connected":
+                    agent("disconnect", pid)
+                raise
+            log("rollback verified")
         raise
 
 
@@ -340,9 +376,11 @@ class Recovery:
             self.reason = f"{cause} wait={max(cooldown, budget) - now:.1f}s"
             return False
         self.reason = "threshold"
+        return True
+
+    def record_attempt(self, now):
         self.attempts.append(now)
         self.last = now
-        return True
 
 
 def watch(pid):
@@ -407,7 +445,8 @@ def watch(pid):
                 log("incident pool=%s targets=%s" % (
                     len([o for o in read(ACTIVE)["outbounds"] if o["tag"].startswith("proxy-out")]),
                     len(results)))
-                reload_if_needed(pid, force=True, running=lambda: running(0))
+                reload_if_needed(pid, force=True, running=lambda: running(0),
+                                 on_attempt=lambda: recovery.record_attempt(time.monotonic()))
         except Exception as error:
             log(type(error).__name__)
             if not running(5000):

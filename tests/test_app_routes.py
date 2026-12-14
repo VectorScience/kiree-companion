@@ -1,5 +1,6 @@
 import unittest
-from app_routes import china, path, region, media_stats
+from unittest.mock import patch
+from app_routes import display, china, path, region, media_stats
 
 
 class AppRoutes(unittest.TestCase):
@@ -8,6 +9,14 @@ class AppRoutes(unittest.TestCase):
                  "12:00:01 udp 10.0.0.1 12345 r_rtp: 0 s_rtp: 0"]
         self.assertEqual(media_stats(lines, "10.0.0.1", "12345"), [("12:00:00", 52, 0)])
         self.assertFalse(media_stats(lines, "10.0.0.1", "1234"))
+        self.assertFalse(media_stats(lines, "0.0.1", "12345"))
+
+    def test_private_output(self):
+        with patch("builtins.print") as output:
+            display(False, ("CN",), ("192.0.2.1", 12345))
+            output.assert_called_once_with("CN")
+            display(True, ("CN",), ("192.0.2.1", 12345))
+            output.assert_called_with("CN", "192.0.2.1", 12345)
 
     def test_geoip(self):
         data = b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\x01\x00\x01\x00\x10\x18"

@@ -19,6 +19,30 @@ function Compile-Tray([string]$output,[switch]$TestMode) {
     & $compiler @flags
     Check-Exit
 }
+function Invoke-InstallTransaction([string]$folder, [string[]]$paths, [scriptblock]$install) {
+    $existing = Test-Path -LiteralPath $folder
+    $saved = @{}
+    foreach ($path in $paths) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $saved[$path] = [IO.File]::ReadAllBytes($path)
+        }
+    }
+    try { & $install }
+    catch {
+        $failure = $_
+        foreach ($path in $paths) {
+            if ($saved.ContainsKey($path)) {
+                [IO.File]::WriteAllBytes($path,$saved[$path])
+            } elseif (Test-Path -LiteralPath $path -PathType Leaf) {
+                Remove-Item -LiteralPath $path
+            }
+        }
+        if (!$existing -and (Test-Path -LiteralPath $folder) -and !(Get-ChildItem -LiteralPath $folder -Force)) {
+            [IO.Directory]::Delete($folder)
+        }
+        throw $failure
+    }
+}
 if ($Action -ne 'test') {
     if (Get-Process -Name kiree,KireeTray,kiree-xray -ErrorAction SilentlyContinue) {
         throw 'Disconnect and exit Kiree and any old tray helper first.'
@@ -49,10 +73,11 @@ if (!$Python) {
         $Python=& py.exe -3 -I -c 'import sys;print(sys.executable)'
     } else { $Python=(Get-Command python.exe).Source }
 }
-$pyw=& $Python -I -c "import sys,pathlib;sys.exit(1) if sys.version_info<(3,9) else print(pathlib.Path(sys.executable).with_name('pythonw.exe'))"
+$pyw=& $Python -I -c "import sys,pathlib;p=pathlib.Path(sys.executable).with_name('pythonw.exe');sys.exit(1) if sys.version_info<(3,9) or sys.maxsize<=2**32 else print(p if p.is_file() else pathlib.Path(sys.prefix,'pythonw.exe'))"
 Check-Exit
 if (!$pyw -or !(Test-Path -LiteralPath $pyw)) {throw 'Install 64-bit Python 3.9+ with pythonw.exe.'}
 if ($Action -eq 'test') {
+    . "$PSScriptRoot\tests\InstallTests.ps1"
     $file=Join-Path $env:TEMP ("KireeTests-"+[guid]::NewGuid()+'.exe')
     try {
         Compile-Tray $file -TestMode
@@ -70,16 +95,19 @@ if (!$KireePath) {
 if (!$KireePath -or !(Test-Path -LiteralPath $KireePath -PathType Leaf) -or (Split-Path $KireePath -Leaf) -ne 'kiree.exe') {
     throw 'Install Kiree first or pass -KireePath "D:\Apps\Kiree\kiree.exe".'
 }
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Set-Content $marker '1' -Encoding ASCII
-Compile-Tray $target
-Copy-Item "$src\Kiree-Direct.cmd","$src\kiree_doh.py" -Destination $dir -Force
-Set-Content "$dir\python.path" $pyw -Encoding UTF8
-Set-Content "$dir\kiree.path" (Get-Item -LiteralPath $KireePath).FullName -Encoding UTF8
-$shortcut=$shell.CreateShortcut($link)
-$shortcut.TargetPath=$target
-$shortcut.WorkingDirectory=$dir
-$shortcut.IconLocation="$KireePath,0"
-$shortcut.Save()
-if ($shell.CreateShortcut($link).TargetPath -ne $target) {throw 'Shortcut verification failed'}
+$files = @($marker,$target,"$dir\Kiree-Direct.cmd","$dir\kiree_doh.py","$dir\python.path","$dir\kiree.path",$link)
+Invoke-InstallTransaction $dir $files {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Set-Content $marker '1' -Encoding ASCII
+    Compile-Tray $target
+    Copy-Item "$src\Kiree-Direct.cmd","$src\kiree_doh.py" -Destination $dir -Force
+    Set-Content "$dir\python.path" $pyw -Encoding UTF8
+    Set-Content "$dir\kiree.path" (Get-Item -LiteralPath $KireePath).FullName -Encoding UTF8
+    $shortcut=$shell.CreateShortcut($link)
+    $shortcut.TargetPath=$target
+    $shortcut.WorkingDirectory=$dir
+    $shortcut.IconLocation="$KireePath,0"
+    $shortcut.Save()
+    if ($shell.CreateShortcut($link).TargetPath -ne $target) {throw 'Shortcut verification failed'}
+}
 Write-Host 'Installed. Search for Kiree Companion in Start.'

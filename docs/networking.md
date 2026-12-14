@@ -118,7 +118,7 @@ Choose a read-only PowerShell command based on the question you need to answer.
 | Which process bound a UDP port? | `Get-NetUDPEndpoint` | Local address, port, and process ID. No media counters. |
 | Which DNS answers are cached? | `Get-DnsClientCache` | Names, records, and remaining lifetime. The cache alone cannot identify the resolver. |
 
-Run `python tests/app_routes.py` from the repository root to inspect WeChat, Feishu, and the meeting engine. Check that log samples are current and compare RTP counters for the same interface and port. Without fresh samples, the result is inconclusive.
+Run `python tests/app_routes.py` from the repository root to inspect WeChat, Feishu, and the meeting engine. For local analysis only, add `--verbose` to see addresses and counters. Check that log samples are current and compare RTP counters for the same interface and port. Without fresh samples, the result is inconclusive.
 
 | Output | Interpretation |
 |---|---|

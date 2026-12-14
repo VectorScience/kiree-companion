@@ -1,4 +1,5 @@
 """Read-only Windows integration check. No packet contents or account data."""
+import argparse
 import ipaddress
 import json
 import os
@@ -67,7 +68,7 @@ def path(local, remote, tun, physical, exits):
 def media_stats(lines, ip, port):
     samples = []
     for line in lines:
-        if ip not in line or not re.search(r"(?<![0-9])" + re.escape(port) + r"(?![0-9])", line):
+        if not re.search(r"(?<![0-9.])" + re.escape(ip) + r"(?![0-9.])", line) or not re.search(r"(?<![0-9])" + re.escape(port) + r"(?![0-9])", line):
             continue
         clock = re.search(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", line)
         counts = dict(re.findall(r"([sr]_rtp): ([0-9]+)", line))
@@ -76,7 +77,15 @@ def media_stats(lines, ip, port):
     return samples
 
 
+def display(verbose, public, details):
+    print(*public, *(details if verbose else ()))
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verbose", action="store_true",
+                        help="Include IPs, ports, process IDs, RTC times and counters. Keep private.")
+    verbose = parser.parse_args().verbose
     root = Path(os.environ["APPDATA"]) / "com.fyrolabs/kiree/xray"
     ranges = china((root / "geoip-only-cn-private.dat").read_bytes())
     script = r"""
@@ -102,7 +111,7 @@ def main():
         raise SystemExit("Kiree TUN not active")
     media = {"Feishu-RTC", "video_conference_sdk", "FeishuMeeting", "LarkMeeting", "ByteMeeting"}
     owners = {pid: app for pid, app in info["apps"].items() if app in media}
-    print("RTC/meeting processes:", owners or "NOT OBSERVED")
+    display(verbose, ("RTC/meeting processes:", len(owners)), (owners,))
     udp = subprocess.check_output(["netstat.exe", "-ano", "-p", "UDP"]).decode("ascii", "ignore")
     folder = Path(os.environ["APPDATA"]) / "LarkShell/sdk_storage/log/native-pc-sdk/rtc-sdk"
     logs = sorted(folder.glob(datetime.now().strftime("%Y-%m-%d_*rtclog.log")))
@@ -119,10 +128,10 @@ def main():
         if len(cols) == 4 and cols[3] in owners:
             ip, port = cols[1].rsplit(":", 1)
             adapter = "TUN" if ip in info["tun"] else "physical" if ip in info["physical"] else "other/wildcard"
-            print("UDP binding", owners[cols[3]], cols[3], adapter, port)
+            display(verbose, ("UDP binding", owners[cols[3]], adapter), (cols[3], port))
             samples = media_stats(lines, ip, port)
             if samples:
-                print("  RTC log time, RTP received/sent:", samples[-2:])
+                display(verbose, ("  RTC counters found in local log",), (samples[-2:],))
     rows = []
     for line in subprocess.check_output(["netstat.exe", "-ano", "-p", "TCP"]).decode("ascii", "ignore").splitlines():
         cols = line.split()
@@ -140,7 +149,7 @@ def main():
                           for app, local, remote in rows if app in names})
         print(label, len(samples), "TCP endpoints" if samples else "NOT OBSERVED")
         for row in samples:
-            print(" ", *row)
+            display(verbose, (" ", row[0], *row[2:]), (row[1],))
     print("Meeting audio/video UDP: peer NOT VERIFIED (remote address unavailable)")
 
 

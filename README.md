@@ -2,6 +2,10 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
+**Unofficial project.** Kiree Companion is independently developed and is neither affiliated with nor endorsed by Kiree. The [MIT License](LICENSE) covers this repository’s code and documentation.
+
+[Release notes](CHANGELOG.md) · [Security and privacy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
 Kiree Companion is a per-user helper for Windows. It keeps Kiree in the notification area, configures DNS over HTTPS (DoH) for Smart China, and reconnects the tunnel after repeated network failures. It updates the user profile and leaves Kiree’s installation files intact.
 
 For a walkthrough of network interfaces, proxies, and TUN routing rules, read the [networking guide](docs/networking.md).
@@ -81,7 +85,7 @@ Probe timings are cumulative milliseconds from request start. During failures, t
 
 Run **test.cmd** for offline tests. For a live, read-only check, open WeChat and join a Feishu meeting, then run `python tests/app_routes.py` from the repository root. See [how to interpret the results](docs/networking.md#check-the-path). This check cannot trigger a reconnect.
 
-**Keep diagnostics private.** The full profile can contain credentials. Logs and test output can reveal remote addresses.
+**Keep diagnostics private.** The full profile can contain credentials. Logs can reveal remote addresses. The route check hides IPs, ports, process IDs, and RTC times by default. Use `--verbose` only for local diagnosis.
 
 ## Update or remove
 

@@ -2,6 +2,10 @@
 
 [English](README.md) · **简体中文**
 
+**非官方项目。** Kiree Companion 独立开发，与 Kiree 没有关联，也未获其背书。[MIT 许可证](LICENSE)仅适用于本仓库的代码与文档。
+
+[更新记录](CHANGELOG.zh-CN.md) · [安全与隐私](SECURITY.zh-CN.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
+
 Kiree Companion 是 Windows 版 Kiree 的辅助工具，按用户安装。它让 Kiree 在关闭窗口后留在托盘，为 Smart China 配置加密 DNS（DoH），并在网络连续失败时重连。它更新用户配置，保留 Kiree 安装文件。
 
 想了解网络原理、代理和 TUN 规则，请看[这个文档](docs/networking.zh-CN.md)。
@@ -81,7 +85,7 @@ Get-Content "$env:LOCALAPPDATA\KireeCompanion\DoH.log" -Tail 10
 
 运行 **test.cmd** 执行离线测试。要只读检查实际连接，请打开微信并加入飞书会议，在仓库根目录运行 `python tests/app_routes.py`。详见[如何解读结果](docs/networking.zh-CN.md#验证连接路径)。这项检查不会触发重连。
 
-**请保护诊断数据。** 完整配置可能包含凭据，日志和测试输出可能暴露远端地址。
+**请保护诊断数据。** 完整配置可能包含凭据，日志可能暴露远端地址。分流检查默认隐藏 IP、端口、进程 ID 和 RTC 时间。仅在本机排查时使用 `--verbose`。
 
 ## 更新与卸载
 
