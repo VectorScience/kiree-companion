@@ -57,3 +57,11 @@
 - setup.ps1　安装、编译、测试和卸载
 
 仓库不含 Kiree 客户端、订阅、账户凭据、节点数据或预编译二进制文件。
+
+## 微信与飞书会议分流实测
+
+打开微信、飞书并加入会议后，在仓库根目录执行 `python tests/app_routes.py`。只读检查已建立的 IPv4 TCP 连接，使用本机 Kiree GeoIP 库判断目标地址。输出包含远端 IP，请勿公开分享。此检查独立于断网重连探测。
+
+- physical 表示物理网卡源地址。TUN/direct-match 表示 Xray 同时有到相同 IP 和端口的物理网卡连接，无法唯一关联每条会话。
+- unconfirmed 表示出口未确认，域名重新解析可能改变目标地址。CN 仅代表地址分类。
+- 单列 video_conference_sdk 和加载 VolcEngineRTC.dll 的飞书进程，显示其 IPv4 UDP 本地绑定。绑定网卡不能证明实际发送路径。未采到连接不算通过。此检查不能确认共享进程的具体业务或 UDP 音视频流。

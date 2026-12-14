@@ -58,7 +58,7 @@ if ($Action -eq 'test') {
         Compile-Tray $file -TestMode
         & $file
         Check-Exit
-        & $Python -I "$PSScriptRoot\tests\test_dns.py"
+        & $Python -I -m unittest discover -s "$PSScriptRoot\tests"
         Check-Exit
     } finally {if(Test-Path $file){Remove-Item -LiteralPath $file}}
     return
