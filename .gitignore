@@ -8,3 +8,12 @@ __pycache__/
 smoke*
 .env*
 *.tmp
+
+*.bundle
+*.bak*
+*.pem
+*.key
+*.pfx
+*.zip
+*.dmp
+*.dat

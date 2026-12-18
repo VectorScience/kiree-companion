@@ -100,16 +100,16 @@ class Tray : Form
     {
         var item = (ToolStripItem)sender;
         item.Enabled = false;
-        item.Text = "正在断开并退出…";
+        item.Text = Label("Disconnecting…", "正在断开并退出…");
         try
         {
             bool ok = await System.Threading.Tasks.Task.Run(() => Disconnect(Request, () => Thread.Sleep(500)));
             if (!ok || Process.GetProcessesByName("kiree-xray").Length != 0)
-                throw new Exception("VPN 尚未断开");
+                throw new Exception(Label("VPN is still connected", "VPN 尚未断开"));
             if (!p.HasExited)
                 p.Kill();
             if (!p.WaitForExit(2500))
-                throw new Exception("客户端未退出");
+                throw new Exception(Label("Client is still running", "客户端未退出"));
             timer.Stop();
             icon.Visible = false;
             icon.Dispose();
@@ -118,8 +118,8 @@ class Tray : Form
         catch (Exception e)
         {
             item.Enabled = true;
-            item.Text = "退出 Kiree";
-            MessageBox.Show("未能确认安全退出，请先在 Kiree 中断开连接后重试。\n" + e.Message, "Kiree");
+            item.Text = Label("Exit Kiree", "退出 Kiree");
+            MessageBox.Show(Label("Disconnect in Kiree and try again.\n", "未能确认安全退出，请先在 Kiree 中断开连接后重试。\n") + e.Message, "Kiree");
         }
     }
     void Restore()
@@ -128,6 +128,21 @@ class Tray : Form
         ShowWindowAsync(h, 5);
         SetForegroundWindow(h);
         icon.Visible = true;
+    }
+    public static Rectangle CloseButton(Rectangle window, Rectangle caption)
+    {
+        int width = caption.Width / 3;
+        if (width < 15 || width > 180 || caption.Height <= 0 || caption.Height > 130 ||
+            caption.Left < 0 || caption.Top < 0 || caption.Right > window.Width ||
+            caption.Bottom > window.Height)
+            return Rectangle.Empty;
+        return new Rectangle(window.Left + caption.Right - width, window.Top + caption.Top,
+                             width, caption.Height);
+    }
+    static string Label(string english, string chinese)
+    {
+        return System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh"
+            ? chinese : english;
     }
     void Tick()
     {
@@ -155,13 +170,14 @@ class Tray : Form
             return;
         }
         // Only cover the rightmost native caption button. Never hook other windows.
-        int width = (c.r - c.l) / 3;
-        if (width < 15 || width > 180 || c.b - c.t > 130)
+        Rectangle button = CloseButton(Rectangle.FromLTRB(w.l, w.t, w.r, w.b),
+                                       Rectangle.FromLTRB(c.l, c.t, c.r, c.b));
+        if (button.IsEmpty)
         {
             Hide();
             return;
         }
-        Bounds = new Rectangle(w.l + c.r - width, w.t + c.t, width, c.b - c.t);
+        Bounds = button;
         if (!Visible)
             Show(new OwnerWindow { Handle = h });
     }
@@ -181,8 +197,8 @@ class Tray : Form
                 Restore();
         };
         var menu = new ContextMenuStrip();
-        menu.Items.Add("打开 Kiree", null, (s, e) => Restore());
-        menu.Items.Add("恢复窗口并停用助手", null,
+        menu.Items.Add(Label("Open Kiree", "打开 Kiree"), null, (s, e) => Restore());
+        menu.Items.Add(Label("Restore and disable tray helper", "恢复窗口并停用助手"), null,
                        (s, e) =>
                        {
                            Restore();
@@ -190,7 +206,7 @@ class Tray : Form
                            Application.ExitThread();
                        });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出 Kiree", null, Quit);
+        menu.Items.Add(Label("Exit Kiree", "退出 Kiree"), null, Quit);
         icon.ContextMenuStrip = menu;
         icon.Visible = true;
         MouseUp += (s, e) =>
@@ -222,7 +238,7 @@ class Tray : Form
     {
         exe = Setting("kiree.path");
         if (!File.Exists(exe) || !File.Exists(Setting("python.path")))
-            throw new FileNotFoundException("找不到 Kiree 或 Python，请重新安装助手。");
+            throw new FileNotFoundException(Label("Kiree or Python is missing. Reinstall Companion.", "找不到 Kiree 或 Python，请重新安装助手。"));
         foreach (var key in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" })
             Environment.SetEnvironmentVariable(key, null);
         Environment.SetEnvironmentVariable("NO_PROXY", "localhost,127.0.0.1,::1");

@@ -60,6 +60,39 @@ class Tests(unittest.TestCase):
         dns.PROFILE.write_text(json.dumps(self.data))
         dns.ACTIVE.write_text(json.dumps(fixture()))
 
+    def test_smart_routing_roundtrip(self):
+        c = self.data["networkConfig"]["serviceData"]
+        c["inbounds"] = [{"tag": "tun-in", "protocol": "tun", "sniffing": {
+            "enabled": True, "routeOnly": True, "destOverride": ["http", "tls", "fakedns"]}}]
+        rules = c["routing"]["rules"]
+        rules[-1:] = [
+            {"inboundTag": ["tun-in"], "outboundTag": "direct-out",
+             "ip": ["ext:geoip-only-cn-private.dat:" + key for key in ("cn", "private")]},
+            {"inboundTag": ["tun-in"], "balancerTag": "proxy-balancer"}]
+        dns.PROFILE.write_text(json.dumps(self.data))
+        dns.modify()
+        active = dns.read(dns.PROFILE)["networkConfig"]["serviceData"]
+        self.assertFalse(active["inbounds"][0]["sniffing"]["routeOnly"])
+        self.assertEqual(active["routing"]["domainStrategy"], "IPOnDemand")
+        self.assertEqual(active["routing"]["rules"], rules)
+        self.assertFalse(dns.prepare(active))
+        dns.modify(True)
+        self.assertEqual(dns.read(dns.PROFILE), self.data)
+        c["routing"]["domainStrategy"] = "AsIs"
+        dns.prepare(c)
+        self.assertTrue(c["inbounds"][0]["sniffing"]["routeOnly"])
+
+    def test_separate_outages(self):
+        guard = dns.Recovery()
+        for start in [0, 643, 1011, 1340]:
+            for i in range(4):
+                results = dict.fromkeys(dns.TARGETS, "200")
+                results.update(chatgpt="curl28", youtube="curl28")
+                self.assertEqual(guard.failed(results, start + i*10), i == 3)
+            guard.record_attempt(start + 30)
+            for delta in [50, 70]:
+                guard.failed(dict.fromkeys(dns.TARGETS, "200"), start + delta)
+
     def test_restore(self):
         dns.modify()
         self.assertTrue(dns.MARK.exists())
@@ -67,10 +100,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(dns.read(dns.PROFILE), self.data)
 
     def test_reload_rollback(self):
-        with patch.object(dns, "agent", side_effect=["connected", "connected", None, RuntimeError(), "disconnected", None]) as agent:
+        with patch.object(dns, "agent", side_effect=["connected", "connected", None, RuntimeError(), "disconnected", None, "connected"]) as agent:
             with self.assertRaises(RuntimeError):
                 dns.reload_if_needed(123)
-            self.assertEqual(agent.call_count, 6)
+            self.assertEqual(agent.call_count, 7)
         self.assertEqual(dns.read(dns.PROFILE), self.data)
 
     def test_no_reconnect_if_disconnected(self):
@@ -131,15 +164,82 @@ class Tests(unittest.TestCase):
         for i in (4, 5, 6):
             self.assertFalse(guard.failed(bad, i))
         self.assertTrue(guard.failed(bad, 7))
+        guard.record_attempt(7)
         for i in (8, 9, 10, 306):
             self.assertFalse(guard.failed(bad, i))
         self.assertTrue(guard.failed(bad, 307))
 
     def test_recovery_budget(self):
         guard = dns.Recovery()
-        attempts = [i for i in range(0, 1800, 20) if guard.failed({"x": "curl28", "y": "curl6"}, i)]
+        attempts = []
+        results = {"x": "curl28", "y": "curl6"}
+        for i in range(0, 1800, 20):
+            if guard.failed(results, i):
+                guard.record_attempt(i)
+                attempts.append(i)
         self.assertEqual(attempts, [60, 360, 660])
-        self.assertTrue(guard.failed({"x": "curl28", "y": "curl6"}, 1860))
+        self.assertTrue(guard.failed(results, 1860))
+
+    def test_failed_write_removes_only_new_markers(self):
+        with patch.object(dns.os, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                dns.modify()
+        self.assertFalse(dns.MARK.exists())
+        self.assertEqual(dns.read(dns.PROFILE), self.data)
+
+    def test_mismatch_reloads_restored_profile(self):
+        events = []
+        def agent(action, pid):
+            events.append(action)
+            if action == "connect":
+                data = dns.read(dns.PROFILE)["networkConfig"]["serviceData"]
+                if events.count("connect") == 1:
+                    data["routing"]["rules"] = []
+                dns.ACTIVE.write_text(json.dumps(data))
+            return "connected"
+        with patch.object(dns, "agent", side_effect=agent):
+            with self.assertRaisesRegex(RuntimeError, "Reload verification"):
+                dns.reload_if_needed(123)
+        self.assertEqual(events.count("connect"), 2)
+        self.assertEqual(dns.read(dns.ACTIVE), fixture())
+        self.assertFalse(dns.MARK.exists())
+        self.assertEqual(dns.read(dns.PROFILE), self.data)
+
+    def test_cancelled_attempt_is_free(self):
+        guard = dns.Recovery()
+        for i in range(4):
+            ready = guard.failed({"x": "curl28", "y": "curl6"}, i)
+        self.assertTrue(ready)
+        with patch.object(dns, "agent", side_effect=["connected", "disconnected"]):
+            dns.reload_if_needed(123, force=True, on_attempt=lambda: guard.record_attempt(4))
+        self.assertEqual(guard.attempts, [])
+        self.assertTrue(guard.failed({"x": "curl28", "y": "curl6"}, 5))
+
+    def test_persistent_mismatch_stops_tunnel(self):
+        events = []
+        def agent(action, pid):
+            events.append(action)
+            if action == "connect":
+                dns.ACTIVE.write_text("{}")
+            return "connected"
+        with patch.object(dns, "agent", side_effect=agent):
+            with self.assertRaisesRegex(RuntimeError, "Rollback verification"):
+                dns.reload_if_needed(123)
+        self.assertEqual(events[-1], "disconnect")
+        self.assertEqual(events.count("connect"), 2)
+
+    def test_undo_releases_all_markers(self):
+        self.data["networkConfig"]["serviceData"] = self.multi()
+        dns.PROFILE.write_text(json.dumps(self.data))
+        dns.modify()
+        dns.modify(True)
+        self.assertFalse(list(dns.HOME.glob("*managed")))
+        custom = self.multi()
+        dns.prepare(custom)
+        self.data["networkConfig"]["serviceData"] = custom
+        dns.PROFILE.write_text(json.dumps(self.data))
+        dns.modify(True)
+        self.assertEqual(dns.read(dns.PROFILE), self.data)
 
     def test_manual_disconnect_wins(self):
         with patch.object(dns, "agent", side_effect=["connected", "disconnected"]) as call:
