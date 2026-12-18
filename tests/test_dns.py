@@ -137,9 +137,9 @@ class Tests(unittest.TestCase):
 
     def test_recovery_budget(self):
         guard = dns.Recovery()
-        attempts = [i for i in range(0, 1800, 20) if guard.failed({"x": "curl28"}, i)]
+        attempts = [i for i in range(0, 1800, 20) if guard.failed({"x": "curl28", "y": "curl6"}, i)]
         self.assertEqual(attempts, [60, 360, 660])
-        self.assertTrue(guard.failed({"x": "curl28"}, 1860))
+        self.assertTrue(guard.failed({"x": "curl28", "y": "curl6"}, 1860))
 
     def test_manual_disconnect_wins(self):
         with patch.object(dns, "agent", side_effect=["connected", "disconnected"]) as call:
@@ -167,7 +167,33 @@ class ProbeTests(unittest.TestCase):
     def test_one_persistent_site_with_three_retries(self):
         guard = dns.Recovery()
         r = dict(g="204", y="curl28/5/6/0/6000/142.251.151.4", c="200", a="403")
-        self.assertEqual([guard.failed(r, i) for i in range(4)], [False] * 3 + [True])
+        self.assertEqual([guard.failed(r, i) for i in range(4)], [False] * 4)
+
+    def test_failed_candidate_reverts(self):
+        with patch.object(dns.subprocess, "run") as run, patch.object(dns, "probe", return_value="curl28"), patch.object(dns, "log"), patch.object(dns.Path, "read_text", return_value="kiree.exe"):
+            run.return_value.stdout = b"Selects: proxy-out-1"
+            dns.choose_site("ace", ["proxy-out-1", "proxy-out-2"], 0)
+            self.assertEqual(run.call_args_list[0].args[0][-2:], ["--server=127.0.0.1:49376", "site-ace"])
+            self.assertEqual(run.call_args_list[1].args[0][-1], "proxy-out-2")
+            self.assertEqual(run.call_args_list[2].args[0][-1], "-r")
+
+    def test_site_switch_then_release(self):
+        state = {}
+        cfg = dict(api=dns.CONTROL, outbounds=[dict(tag="proxy-out-1"), dict(tag="proxy-out-2")])
+        with patch.object(dns, "choose_site") as choose:
+            for t in (0, 5, 20):
+                dns.switch_sites(state, {"youtube": 3}, t, cfg)
+            self.assertEqual(choose.call_count, 2)
+            dns.switch_sites(state, {}, 150, cfg)
+            self.assertIsNone(choose.call_args.args[-1])
+            self.assertFalse(state)
+
+    def test_second_site_must_also_persist(self):
+        guard = dns.Recovery()
+        for t in range(12):
+            self.assertFalse(guard.failed({"x":"curl28", "y":"200"}, t))
+        for t in range(4):
+            self.assertEqual(guard.failed({"x":"curl28", "y":"curl28"}, t+12), t == 3)
 
     def test_alternating_targets_never_accumulate(self):
         guard = dns.Recovery()
@@ -198,7 +224,7 @@ class ProbeTests(unittest.TestCase):
 
     def test_controls_are_not_votes(self):
         self.assertFalse(set(dns.CONTROLS) & set(dns.TARGETS))
-        self.assertEqual(len(dns.TARGETS), 4)
+        self.assertEqual(len(dns.TARGETS), 5)
 
 
 if __name__ == "__main__":
