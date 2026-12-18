@@ -1,6 +1,7 @@
 """Per-user Kiree DoH adapter. Never persist the account or node configuration."""
 import concurrent.futures
 import subprocess
+import re
 import ctypes
 import datetime
 import http.client
@@ -55,7 +56,89 @@ def patch(config, undo=False):
     return True
 
 
+CONTROL = {"listen": "127.0.0.1:49376", "tag": "companion-local", "services": ["RoutingService"]}
+
+
+def site_pool(config, undo=False):
+    routing = config["routing"]
+    groups, rules = routing.get("balancers", []), routing["rules"]
+    if not groups or not rules or rules[-1] != dict(ruleTag="99-default", inboundTag=["tun-in"],
+                                                     balancerTag="proxy-balancer"):
+        return False
+    if groups[0] != dict(tag="proxy-balancer", selector=["proxy-out"],
+                         strategy={"type": "leastPing"}, fallbackTag="block-out"):
+        return False
+    sites = [dict(groups[0], tag="site-" + name) for name in TARGETS]
+    routes = [dict(ruleTag=b["tag"], inboundTag=["tun-in"], balancerTag=b["tag"],
+                   domain=["full:" + urlsplit(url).hostname]) for b, url in zip(sites, TARGETS.values())]
+    if undo:
+        if (config.get("api") != CONTROL or groups[1:] != sites
+                or rules[-1-len(routes):-1] != routes):
+            return False
+        del groups[1:], rules[-1-len(routes):-1], config["api"]
+    else:
+        if len(groups) != 1 or "api" in config:
+            return False
+        config["api"] = CONTROL.copy()
+        groups.extend(sites)
+        rules[-1:-1] = routes
+    return True
+
+
+def choose_site(name, nodes, attempt):
+    exe = Path((HOME / "kiree.path").read_text(encoding="utf-8-sig").strip()).with_name("kiree-xray.exe")
+    args = [str(exe), "api", "bo", "--server=" + CONTROL["listen"], "-b", "site-" + name]
+    def command(argv):
+        return subprocess.run(argv, capture_output=True, check=True, timeout=5,
+                              creationflags=subprocess.CREATE_NO_WINDOW).stdout.decode("ascii", "ignore")
+
+    if attempt is None:
+        command(args + ["-r"])
+        return
+    info = command([str(exe), "api", "bi", args[3], args[5]])
+    current = re.findall(r"proxy-out-[0-9]+", info)
+    alternatives = [node for node in nodes if node not in current]
+    if not alternatives:
+        alternatives = [node for node in nodes if node not in current[:1]]
+    if not alternatives:
+        return
+    choice = alternatives[attempt % len(alternatives)]
+    command(args + [choice])
+    verified = False
+    try:
+        verified = reachable(probe(TARGETS[name]))
+        log(f"site {name} selection {choice} verified={verified}")
+    finally:
+        if not verified:
+            command(args + ["-r"])
+
+
+def switch_sites(state, streaks, now, config):
+    if config.get("api") != CONTROL:
+        return
+    nodes = [o["tag"] for o in config["outbounds"] if o["tag"].startswith("proxy-out-")]
+    if len(nodes) < 2:
+        return
+    for name in TARGETS:
+        count = streaks.get(name, 0)
+        index, last = state.get(name, (0, -999))
+        if count >= RETRIES and now - last >= 15:
+            choose_site(name, nodes, index)
+            state[name] = index + 1, now
+        elif not count and name in state and now - last >= 120:
+            choose_site(name, nodes, None)
+            del state[name]
+
+
 def pool(config, undo=False):
+    if undo and site_pool(config, True):
+        pool(config, True)
+        return True
+    changed = base_pool(config, undo)
+    return (not undo and site_pool(config)) or changed
+
+
+def base_pool(config, undo=False):
     """Only the stock multi-node Kiree pool, never a manually selected server."""
     groups = config["routing"].get("balancers", [])
     nodes = [x for x in config["outbounds"] if x["tag"].startswith("proxy-out")]
@@ -116,7 +199,7 @@ def smart_route(config, undo=False):
 
 def matches(config, expected):
     return tun_sniff(config) == tun_sniff(expected) and all(
-        config.get(k) == expected.get(k) for k in ("routing", "dns", "observatory"))
+        config.get(k) == expected.get(k) for k in ("routing", "dns", "observatory", "api"))
 
 
 def prepare(config):
@@ -241,6 +324,7 @@ TARGETS = {
     "cloudflare": "https://www.cloudflare.com/cdn-cgi/trace",
     "chatgpt": "https://chatgpt.com/robots.txt",
     "youtube": "https://www.youtube.com/generate_204",
+    "ace": "https://get-ace.vercel.app/robots.txt",
 }
 
 
@@ -367,7 +451,7 @@ class Recovery:
         else:
             self.healthy = 0
         self.reason = "retry"
-        if max(self.streaks.values(), default=0) <= RETRIES:
+        if sum(n > RETRIES for n in self.streaks.values()) < 2:
             return False
         cooldown = self.last + (300 if self.attempts else 60)
         budget = self.attempts[0] + 1800 if len(self.attempts) >= 3 else float("-inf")
@@ -397,6 +481,7 @@ def watch(pid):
     seen = loaded = None
     last_attempt = -100
     recovery = Recovery()
+    switches = {}
     diagnostic = None
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     next_check = time.monotonic() + 15
@@ -410,6 +495,7 @@ def watch(pid):
                 continue
             stamp = ACTIVE.stat().st_mtime_ns
             if stamp != loaded:
+                switches.clear()
                 log("session configuration loaded")
                 recovery.streaks.clear()
                 recovery.healthy = 0
@@ -441,6 +527,8 @@ def watch(pid):
                 log(f"outage streaks={recovery.streaks} reconnect={reconnect} reason={recovery.reason}")
                 if not reconnect and (diagnostic is None or diagnostic.done()):
                     diagnostic = executor.submit(diagnostics, results, stamp)
+            if not reconnect and (switches or recovery.streaks):
+                switch_sites(switches, recovery.streaks, time.monotonic(), read(ACTIVE))
             if reconnect:
                 log("incident pool=%s targets=%s" % (
                     len([o for o in read(ACTIVE)["outbounds"] if o["tag"].startswith("proxy-out")]),

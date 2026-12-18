@@ -53,11 +53,11 @@ The watcher checks for profile changes and asks Kiree’s local agent to reload 
 
 ## When the tunnel reconnects
 
-The watcher starts checking about 15 seconds after a session loads. Every 20 seconds, Windows `curl.exe` probes Google, Cloudflare, ChatGPT’s public `robots.txt`, and YouTube in parallel over IPv4. Each request bypasses environment proxies and has a six-second timeout.
+The watcher starts checking about 15 seconds after a session loads. Every 20 seconds, Windows `curl.exe` probes Google, Cloudflare, ChatGPT’s public `robots.txt`, YouTube, and `get-ace.vercel.app` in parallel over IPv4. Each request bypasses environment proxies and has a six-second timeout.
 
-- **One site fails.** The watcher schedules three early retries. Four consecutive network failures at the same site qualify for a reconnect. Any HTTP response over HTTPS, including 403, resets that site’s counter. Successful playback and account access require separate checks.
-- **The outage persists.** Reconnects are at least five minutes apart, with at most three attempts in a rolling 30-minute window. A single unreachable site can interrupt healthy connections.
-- **All four sites respond twice in a row.** The watcher clears the outage budget. A new incident still has a minimum interval of 60 seconds since the last attempt.
+- **One site fails.** The watcher schedules three early retries. After three consecutive network failures, it can temporarily select another node for that site alone; an unsuccessful probe reverts the selection. Once the site recovers, it returns to automatic selection after about two minutes. Any HTTPS response, including 403, resets that site’s failure count.
+- **The outage persists.** A reconnect requires at least two sites to each have four consecutive network failures at the same time. Reconnects are at least five minutes apart, with at most three attempts in a rolling 30-minute window. Two consecutive healthy rounds clear the outage budget.
+- **You disconnect manually.** The watcher checks the client, configuration, and session before acting and skips recovery when the tunnel is disconnected.
 - **You disconnect manually.** The watcher checks the client and session before acting and skips recovery when the tunnel is already disconnected.
 
 ## Verify and troubleshoot
